@@ -31,6 +31,7 @@ from .const import (
     HOMEWORK_MAX_DAYS,
     INFO_SURVEY_LIMIT_MAX_DAYS,
     DISCUSSIONS_TO_LOAD,
+    DISCUSSIONS_TAB,
     EVENT_TYPE,
     DEFAULT_REFRESH_INTERVAL,
     DEFAULT_ALARM_OFFSET,
@@ -140,12 +141,18 @@ def get_overall_average(period):
     if period is None:
         return None
     try:
-        return period.overall_average
+        overall_average = period.overall_average
     except Exception as ex:
         _LOGGER.info(
             "Error getting overall average from period (%s): %s", period.name, ex
         )
         return None
+    # Pronote gives "17,87", and "-1" when there is no average
+    try:
+        overall_average = float(overall_average.replace(",", "."))
+    except (AttributeError, ValueError):
+        return None
+    return None if overall_average == -1 else overall_average
 
 
 def get_information_and_surveys(client, date_from):
@@ -415,7 +422,12 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
                 pass
             # shared across children: only drop this client's periods (incl. ones replaced by a refresh())
             PronotePeriod.instances.difference_update(
-                [p for p in list(PronotePeriod.instances) if p._client is client]
+                [
+                    p
+                    for p in list(PronotePeriod.instances)
+                    # _strip_client_refs already cut the ones reached through the grades
+                    if p._client is client or p._client is None
+                ]
             )
 
     async def _save_credentials(self, client):
@@ -604,17 +616,24 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
         # Fetched before the news page: a PRONOTE refusal poisons the session
         # for the rest of the cycle, and the news page is the part that asks
         # for one request per item. Whatever it costs, it costs it last.
-        if self.config_entry.options.get(
+        #
+        # Some schools close the messaging tab to parents: asking anyway gets
+        # the call refused, and a refusal makes pronotepy reset the session.
+        if not self.config_entry.options.get(
                 "discussions", DEFAULT_DISCUSSIONS_ENABLED
         ):
+            self.pending_discussion_marks = []
+            self.data["discussions"] = None
+        elif DISCUSSIONS_TAB not in client.communication.authorized_onglets:
+            self.pending_discussion_marks = []
+            self.data["discussions"] = None
+            _LOGGER.debug("Discussions tab not accessible to this account")
+        else:
             pending_marks = self.pending_discussion_marks
             self.pending_discussion_marks = []
             self.data["discussions"] = await self.hass.async_add_executor_job(
                 get_discussions, client, pending_marks
             )
-        else:
-            self.pending_discussion_marks = []
-            self.data["discussions"] = None
 
         # Information and Surveys
         information_days = self.config_entry.options.get(
@@ -675,6 +694,13 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
         # Punishments
         self.data["punishments"] = await self.hass.async_add_executor_job(
             get_punishments, current_period
+        )
+        self.compare_data(
+            previous_data,
+            "punishments",
+            ["date", "nature", "giver", "circumstances"],
+            "new_punishment",
+            format_punishment,
         )
 
         # iCal
@@ -776,6 +802,13 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
                     self.data[
                         f"punishments_{period_key}"
                     ] = await self.hass.async_add_executor_job(get_punishments, period)
+                    self.compare_data(
+                        previous_data,
+                        f"punishments_{period_key}",
+                        ["date", "nature", "giver", "circumstances"],
+                        "new_punishment",
+                        format_punishment,
+                    )
                     self.data[
                         f"overall_average_{period_key}"
                     ] = await self.hass.async_add_executor_job(
