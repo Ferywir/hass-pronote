@@ -125,7 +125,9 @@ jobs:
           manifest=custom_components/pronote/manifest.json
           jq --arg v "$tag" '.version = $v' "$manifest" > "$RUNNER_TEMP/manifest.json"
           cp "$RUNNER_TEMP/manifest.json" "$manifest"
-          (cd custom_components/pronote && zip -qr "$RUNNER_TEMP/pronote.zip" ./)
+          # -x __pycache__: the smoke test just ran compileall over this
+          # very directory, and its bytecode has no business in the zip.
+          (cd custom_components/pronote && zip -qr "$RUNNER_TEMP/pronote.zip" ./ -x "*__pycache__*")
           git checkout -- "$manifest"
 
           # --repo, because "Prepare git" added an upstream remote and gh
