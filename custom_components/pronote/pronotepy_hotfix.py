@@ -277,15 +277,25 @@ def _parent_post(
 
 
 def _information_fetch_content(self) -> None:
-    """Upstream 2.15.6 implementation, with the user's genre instead of a hardcoded 4.
+    """Upstream 2.15.6 implementation, read as the person the request is signed for.
 
-    On parent accounts (genre 5), PRONOTE rejects the request with
-    "La page a expiré !" and pronotepy calls refresh(), a full re-login.
+    Since 2.15, content() and attachments() fetch the item instead of reading
+    it from the listing, and name client.info as the reader. On a parent
+    account that is the wrong person: client.info is built once at login from
+    the parent's resource and set_child never rebuilds it, while
+    ParentClient.post signs the very same request with the selected child
+    (clients.py: "membre": {"N": _selected_child.id, "G": 4}). PRONOTE answers
+    that mismatch with "20 | La page a expiree (11)", calls refresh() -- a
+    full re-login -- and the refusal poisons every request left in the cycle,
+    discussions included.
+
+    A student account has no selected child and keeps client.info.
     """
     if self._raw_content is not None:
         return
 
-    genre = self._client.info.raw_resource.get("G", 4)
+    reader = getattr(self._client, "_selected_child", None) or self._client.info
+    genre = reader.raw_resource.get("G", 4)
     resp = self._client.post(
         "PageActualites",
         8,
@@ -294,7 +304,7 @@ def _information_fetch_content(self) -> None:
                 "N": self.id,
                 "genrePublic": genre,
                 "public": {
-                    "N": self._client.info.id,
+                    "N": reader.id,
                     "G": genre,
                 },
             },
