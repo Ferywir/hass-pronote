@@ -128,7 +128,10 @@ jobs:
           (cd custom_components/pronote && zip -qr "$RUNNER_TEMP/pronote.zip" ./)
           git checkout -- "$manifest"
 
+          # --repo, because "Prepare git" added an upstream remote and gh
+          # picks a remote named upstream over origin when left to guess.
           gh release create "$tag" "$RUNNER_TEMP/pronote.zip" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$RELEASE_BRANCH" \
             --title "$tag — upstream $latest" \
-            --notes "Automatic merge of upstream [$latest](https://github.com/$UPSTREAM/releases/tag/$latest) into \`$RELEASE_BRANCH\`, which keeps the fork's own features (discussions, informations and surveys, server status). No conflict, smoke test passed."
+            --notes "Upstream [$latest](https://github.com/$UPSTREAM/releases/tag/$latest) merged into \`$RELEASE_BRANCH\`, which keeps the fork's own work: discussions with their messages and read/unread switches, informations and surveys with their switches, and the session robustness fixes. Smoke test passed."
