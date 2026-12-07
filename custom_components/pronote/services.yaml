@@ -6,7 +6,7 @@ mark_discussions_as_read:
   fields:
     subject:
       required: false
-      example: "Matin en forêt"
+      example: "Sortie scolaire"
       selector:
         text:
     read:
