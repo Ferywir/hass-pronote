@@ -35,6 +35,7 @@ import pronotepy
 from . import pronotepy_hotfix  # noqa: F401
 ### End Hotfix
 
+
 import json
 import logging
 import re

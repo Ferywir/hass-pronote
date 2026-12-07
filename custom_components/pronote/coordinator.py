@@ -8,7 +8,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import logging
+from pronotepy.dataClasses import Average as PronoteAverage
 from pronotepy.dataClasses import Period as PronotePeriod
+from pronotepy.dataClasses import Util as PronoteUtil
+from pronotepy.exceptions import ParsingError
 from .pronote_helper import *
 from .pronote_formatter import *
 import re
@@ -29,9 +32,12 @@ from .const import (
     LESSON_MAX_DAYS,
     LESSON_NEXT_DAY_SEARCH_LIMIT,
     HOMEWORK_MAX_DAYS,
+    ICAL_MAX_FAILURES,
+    ICAL_TAB,
     INFO_SURVEY_LIMIT_MAX_DAYS,
     DISCUSSIONS_TO_LOAD,
     DISCUSSIONS_TAB,
+    DEFAULT_DISCUSSIONS_ENABLED,
     EVENT_TYPE,
     DEFAULT_REFRESH_INTERVAL,
     DEFAULT_ALARM_OFFSET,
@@ -101,11 +107,58 @@ def get_averages(period):
     if period is None:
         return None
     try:
-        averages = period.averages
-        return averages
+        response = period._client.post(
+            "DernieresNotes", 198, {"Periode": {"N": period.id, "L": period.name}}
+        )
+        services = response["dataSec"]["data"]["listeServices"]["V"]
     except Exception as ex:
         _LOGGER.info("Error getting averages from period (%s): %s", period.name, ex)
         return None
+    try:
+        return [PronoteAverage(service) for service in services]
+    except Exception:
+        # some schools leave out the class average/min/max, or a subject has no average yet
+        return _parse_averages_tolerant(services)
+
+
+def _raw_value(item: dict, key: str):
+    node = item.get(key)
+    if not isinstance(node, dict):
+        return None
+    value = node.get("V")
+    if isinstance(value, str) and "|" in value:
+        # Pronote special grades ("|1" = Absent, ...): same translation as pronotepy
+        try:
+            return PronoteUtil.grade_parse(value)
+        except Exception:
+            return None
+    return value
+
+
+def _parse_averages_tolerant(services):
+    averages = []
+    for item in services:
+        student = _raw_value(item, "moyEleve")
+        out_of = _raw_value(item, "baremeMoyEleve")
+        if student is None or out_of is None:
+            # the averages card needs both
+            continue
+        averages.append(
+            SimpleNamespace(
+                student=student,
+                class_average=_raw_value(item, "moyClasse"),
+                max=_raw_value(item, "moyMax"),
+                min=_raw_value(item, "moyMin"),
+                out_of=out_of,
+                default_out_of=_raw_value(item, "baremeMoyEleveParDefaut") or "",
+                subject=SimpleNamespace(
+                    id=item.get("N"), name=item.get("L"), groups=False
+                ),
+                background_color=(item.get("couleur") or None),
+            )
+        )
+    # Same as before the fallback when nothing is published: empty sensor
+    return averages or None
 
 
 def get_punishments(period):
@@ -313,6 +366,8 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
             ),
         )
         self.config_entry = entry
+        self._ical_failures = 0
+        self._ical_retry_day = None
         self.pending_discussion_marks = []
         # Failed logins in a row, see _async_fetch_data.
         self.auth_failures = 0
@@ -372,10 +427,14 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
             "pronote_version": None,
         }
 
+        # HA cancels async_add_executor_job futures at stop, but the login thread
+        # keeps going and spends the token: keep the new one
+        login = self.hass.loop.run_in_executor(None, get_pronote_client, config_data)
         try:
-            client = await self.hass.async_add_executor_job(
-                get_pronote_client, config_data
-            )
+            client = await asyncio.shield(login)
+        except asyncio.CancelledError:
+            self.hass.async_create_task(self._save_late_login(login))
+            raise
         except AUTH_ERRORS as err:
             self.data = previous_data
             self.auth_failures += 1
@@ -429,6 +488,15 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
                     if p._client is client or p._client is None
                 ]
             )
+
+    async def _save_late_login(self, login):
+        """Save the token rotated by a login whose refresh was cancelled."""
+        try:
+            client = await login
+            if client is not None:
+                await self._save_credentials(client)
+        except Exception as ex:
+            _LOGGER.warning("Error saving pronote credentials: %s", ex)
 
     async def _save_credentials(self, client):
         new_creds = await self.hass.async_add_executor_job(client.export_credentials)
@@ -609,6 +677,15 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
             self.data["homework_period"] = None
             _LOGGER.info("Error getting homework_period from pronote: %s", ex)
 
+        # "homework" runs to the end of the year: no day enters it at midnight
+        self.compare_data(
+            previous_data,
+            "homework",
+            ["date", "subject", "description"],
+            "new_homework",
+            lambda hw: hw,
+        )
+
         # Discussions. The messaging tab belongs to the account rather than to a
         # child, so every entry of a parent account would report the same
         # discussions; the option lets them be exposed by a single entry.
@@ -705,9 +782,21 @@ class PronoteDataUpdateCoordinator(TimestampDataUpdateCoordinator):
 
         # iCal
         try:
-            self.data["ical_url"] = await self.hass.async_add_executor_job(
-                client.export_ical
-            )
+            # a refused tab makes pronotepy log in again at every refresh
+            if ICAL_TAB not in client.communication.authorized_onglets:
+                _LOGGER.debug("iCal tab not accessible to this account")
+            elif self._ical_retry_day is None or today >= self._ical_retry_day:
+                self.data["ical_url"] = await self.hass.async_add_executor_job(
+                    client.export_ical
+                )
+                self._ical_failures = 0
+                self._ical_retry_day = None
+        except ParsingError:
+            # Not published by the school, or one bad response: give up for the day after 3 in a row
+            self._ical_failures += 1
+            if self._ical_failures >= ICAL_MAX_FAILURES:
+                self._ical_retry_day = today + timedelta(days=1)
+                _LOGGER.info("iCal export not available, next try tomorrow")
         except Exception as ex:
             _LOGGER.info("Error getting ical_url from pronote: %s", ex)
 

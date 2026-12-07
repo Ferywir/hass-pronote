@@ -193,7 +193,7 @@
           "alarm_offset": "Time delta for alarm (in minutes, before first lesson of the day)",
           "informations": "Expose informations and surveys (shared by the account: enable on a single child)",
           "information_days": "Days of informations and surveys to fetch",
-          "discussions": "Expose discussions (messaging is shared by the account: enable it on a single child)"
+          "discussions": "Expose the discussions (the messaging tab is shared by the account: enable it on one child only)"
         }
       }
     }

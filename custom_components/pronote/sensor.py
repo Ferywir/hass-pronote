@@ -884,6 +884,9 @@ class PronoteInformationAndSurveysSensor(PronoteGenericSensor):
 class PronoteDiscussionsSensor(PronoteGenericSensor):
     """Representation of a Pronote sensor."""
 
+    # Message contents would fill the database at every refresh
+    _unrecorded_attributes = frozenset({"discussions"})
+
     def __init__(self, coordinator) -> None:
         """Initialize the Pronote sensor."""
         super().__init__(
